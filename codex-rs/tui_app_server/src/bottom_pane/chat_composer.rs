@@ -126,6 +126,8 @@
 //! - While recording, repeated space events keep the recording alive; if they stop for a short
 //!   window, we stop and transcribe.
 use crate::bottom_pane::footer::mode_indicator_line;
+use crate::cli_sprite;
+use crate::cli_sprite::CliSpriteMode;
 use crate::key_hint;
 use crate::key_hint::KeyBinding;
 use crate::key_hint::has_ctrl_or_alt;
@@ -157,6 +159,7 @@ use super::file_search_popup::FileSearchPopup;
 use super::footer::CollaborationModeIndicator;
 use super::footer::FooterMode;
 use super::footer::FooterProps;
+use super::footer::FooterRenderOptions;
 use super::footer::SummaryLeft;
 use super::footer::can_show_left_with_context;
 use super::footer::context_window_line;
@@ -168,9 +171,9 @@ use super::footer::inset_footer_hint_area;
 use super::footer::max_left_width_for_right;
 use super::footer::passive_footer_status_line;
 use super::footer::render_context_right;
-use super::footer::render_footer_from_props;
+use super::footer::render_footer_from_props_with_sprite;
 use super::footer::render_footer_hint_items;
-use super::footer::render_footer_line;
+use super::footer::render_footer_line_with_sprite;
 use super::footer::reset_mode_after_activity;
 use super::footer::single_line_footer_layout;
 use super::footer::toggle_shortcut_mode;
@@ -364,6 +367,7 @@ pub(crate) struct ChatComposer {
     pending_pastes: Vec<(String, String)>,
     large_paste_counters: HashMap<usize, usize>,
     has_focus: bool,
+    animations_enabled: bool,
     frame_requester: Option<FrameRequester>,
     /// Invariant: attached images are labeled in vec order as
     /// `[Image #M+1]..[Image #N]`, where `M` is the number of remote images.
@@ -412,6 +416,8 @@ pub(crate) struct ChatComposer {
     status_line_enabled: bool,
     // Agent label injected into the footer's contextual row when multi-agent mode is active.
     active_agent_label: Option<String>,
+    cli_sprite_mode: CliSpriteMode,
+    cli_sprite_mode_started_at: Instant,
 }
 
 #[derive(Clone, Debug)]
@@ -495,6 +501,7 @@ impl ChatComposer {
             pending_pastes: Vec::new(),
             large_paste_counters: HashMap::new(),
             has_focus: has_input_focus,
+            animations_enabled: true,
             frame_requester: None,
             attached_images: Vec::new(),
             placeholder_text,
@@ -533,6 +540,8 @@ impl ChatComposer {
             status_line_value: None,
             status_line_enabled: false,
             active_agent_label: None,
+            cli_sprite_mode: CliSpriteMode::Idle,
+            cli_sprite_mode_started_at: Instant::now(),
         };
         // Apply configuration via the setter to keep side-effects centralized.
         this.set_disable_paste_burst(disable_paste_burst);
@@ -548,6 +557,21 @@ impl ChatComposer {
 
     pub(crate) fn set_frame_requester(&mut self, frame_requester: FrameRequester) {
         self.frame_requester = Some(frame_requester);
+    }
+
+    pub(crate) fn set_animations_enabled(&mut self, enabled: bool) {
+        self.animations_enabled = enabled;
+    }
+
+    pub(crate) fn set_cli_sprite_mode(&mut self, mode: CliSpriteMode) {
+        if self.cli_sprite_mode == mode {
+            return;
+        }
+        self.cli_sprite_mode = mode;
+        self.cli_sprite_mode_started_at = Instant::now();
+        if let Some(frame_requester) = self.frame_requester.as_ref() {
+            frame_requester.schedule_frame();
+        }
     }
 
     pub fn set_skill_mentions(&mut self, skills: Option<Vec<SkillMetadata>>) {
@@ -4195,6 +4219,23 @@ impl ChatComposer {
             }
             ActivePopup::None => {
                 let footer_props = self.footer_props();
+                let has_override =
+                    self.footer_flash_visible() || self.footer_hint_override.is_some();
+                let sprite_frame = (!has_override).then(|| {
+                    cli_sprite::current_frame(
+                        self.cli_sprite_mode,
+                        self.cli_sprite_mode_started_at,
+                        self.animations_enabled,
+                    )
+                });
+                if let Some(frame_requester) = self.frame_requester.as_ref() {
+                    cli_sprite::schedule_next_frame(
+                        frame_requester,
+                        self.cli_sprite_mode,
+                        self.cli_sprite_mode_started_at,
+                        self.animations_enabled,
+                    );
+                }
                 let show_cycle_hint =
                     !footer_props.is_task_running && self.collaboration_mode_indicator.is_some();
                 let show_shortcuts_hint = match footer_props.mode {
@@ -4225,8 +4266,16 @@ impl ChatComposer {
                 } else {
                     popup_rect
                 };
-                let available_width =
-                    hint_rect.width.saturating_sub(FOOTER_INDENT_COLS as u16) as usize;
+                let left_hint_rect = Rect {
+                    width: hint_rect
+                        .width
+                        .saturating_sub(cli_sprite::footer_prefix_width(sprite_frame)),
+                    ..hint_rect
+                };
+                let available_width = left_hint_rect
+                    .width
+                    .saturating_sub(FOOTER_INDENT_COLS as u16)
+                    as usize;
                 let status_line_active = uses_passive_footer_status_layout(&footer_props);
                 let combined_status_line = if status_line_active {
                     passive_footer_status_line(&footer_props).map(ratatui::prelude::Stylize::dim)
@@ -4271,7 +4320,7 @@ impl ChatComposer {
                         mode_indicator_line(self.collaboration_mode_indicator, show_cycle_hint);
                     let compact = mode_indicator_line(self.collaboration_mode_indicator, false);
                     let full_width = full.as_ref().map(|l| l.width() as u16).unwrap_or(0);
-                    if can_show_left_with_context(hint_rect, left_width, full_width) {
+                    if can_show_left_with_context(left_hint_rect, left_width, full_width) {
                         full
                     } else {
                         compact
@@ -4284,7 +4333,7 @@ impl ChatComposer {
                 };
                 let right_width = right_line.as_ref().map(|l| l.width() as u16).unwrap_or(0);
                 if status_line_active
-                    && let Some(max_left) = max_left_width_for_right(hint_rect, right_width)
+                    && let Some(max_left) = max_left_width_for_right(left_hint_rect, right_width)
                     && left_width > max_left
                     && let Some(line) = combined_status_line.as_ref().map(|line| {
                         truncate_line_with_ellipsis_if_overflow(line.clone(), max_left as usize)
@@ -4294,9 +4343,7 @@ impl ChatComposer {
                     truncated_status_line = Some(line);
                 }
                 let can_show_left_and_context =
-                    can_show_left_with_context(hint_rect, left_width, right_width);
-                let has_override =
-                    self.footer_flash_visible() || self.footer_hint_override.is_some();
+                    can_show_left_with_context(left_hint_rect, left_width, right_width);
                 let single_line_layout = if has_override || status_line_active {
                     None
                 } else {
@@ -4307,7 +4354,7 @@ impl ChatComposer {
                             // want the single-line collapse rules so the mode label can win over
                             // the context indicator on narrow widths.
                             Some(single_line_footer_layout(
-                                hint_rect,
+                                left_hint_rect,
                                 right_width,
                                 left_mode_indicator,
                                 show_cycle_hint,
@@ -4319,6 +4366,12 @@ impl ChatComposer {
                         | FooterMode::QuitShortcutReminder
                         | FooterMode::ShortcutOverlay => None,
                     }
+                };
+                let footer_render_options = FooterRenderOptions {
+                    collaboration_mode_indicator: left_mode_indicator,
+                    show_cycle_hint,
+                    show_shortcuts_hint,
+                    show_queue_hint,
                 };
                 let show_right = if matches!(
                     footer_props.mode,
@@ -4339,32 +4392,33 @@ impl ChatComposer {
                         SummaryLeft::Default => {
                             if status_line_active {
                                 if let Some(line) = truncated_status_line.clone() {
-                                    render_footer_line(hint_rect, buf, line);
+                                    render_footer_line_with_sprite(
+                                        left_hint_rect,
+                                        buf,
+                                        line,
+                                        sprite_frame,
+                                    );
                                 } else {
-                                    render_footer_from_props(
-                                        hint_rect,
+                                    render_footer_from_props_with_sprite(
+                                        left_hint_rect,
                                         buf,
                                         &footer_props,
-                                        left_mode_indicator,
-                                        show_cycle_hint,
-                                        show_shortcuts_hint,
-                                        show_queue_hint,
+                                        footer_render_options,
+                                        sprite_frame,
                                     );
                                 }
                             } else {
-                                render_footer_from_props(
-                                    hint_rect,
+                                render_footer_from_props_with_sprite(
+                                    left_hint_rect,
                                     buf,
                                     &footer_props,
-                                    left_mode_indicator,
-                                    show_cycle_hint,
-                                    show_shortcuts_hint,
-                                    show_queue_hint,
+                                    footer_render_options,
+                                    sprite_frame,
                                 );
                             }
                         }
                         SummaryLeft::Custom(line) => {
-                            render_footer_line(hint_rect, buf, line);
+                            render_footer_line_with_sprite(left_hint_rect, buf, line, sprite_frame);
                         }
                         SummaryLeft::None => {}
                     }
@@ -4376,17 +4430,20 @@ impl ChatComposer {
                     render_footer_hint_items(hint_rect, buf, items);
                 } else if status_line_active {
                     if let Some(line) = truncated_status_line {
-                        render_footer_line(hint_rect, buf, line);
+                        render_footer_line_with_sprite(left_hint_rect, buf, line, sprite_frame);
                     }
                 } else {
-                    render_footer_from_props(
-                        hint_rect,
+                    render_footer_from_props_with_sprite(
+                        left_hint_rect,
                         buf,
                         &footer_props,
-                        self.collaboration_mode_indicator,
-                        show_cycle_hint,
-                        show_shortcuts_hint,
-                        show_queue_hint,
+                        FooterRenderOptions {
+                            collaboration_mode_indicator: self.collaboration_mode_indicator,
+                            show_cycle_hint,
+                            show_shortcuts_hint,
+                            show_queue_hint,
+                        },
+                        sprite_frame,
                     );
                 }
 
@@ -4539,7 +4596,7 @@ mod tests {
             false,
         );
 
-        let area = Rect::new(0, 0, 40, 6);
+        let area = Rect::new(0, 0, 60, 6);
         let mut buf = Buffer::empty(area);
         composer.render(area, &mut buf);
 

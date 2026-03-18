@@ -81,6 +81,7 @@ mod audio_device;
 mod bottom_pane;
 mod chatwidget;
 mod cli;
+mod cli_sprite;
 mod clipboard_paste;
 mod clipboard_text;
 mod collaboration_modes;

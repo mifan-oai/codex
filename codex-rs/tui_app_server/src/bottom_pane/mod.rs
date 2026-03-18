@@ -20,6 +20,7 @@ use crate::app_event_sender::AppEventSender;
 use crate::bottom_pane::pending_input_preview::PendingInputPreview;
 use crate::bottom_pane::pending_thread_approvals::PendingThreadApprovals;
 use crate::bottom_pane::unified_exec_footer::UnifiedExecFooter;
+use crate::cli_sprite::CliSpriteMode;
 use crate::key_hint;
 use crate::key_hint::KeyBinding;
 use crate::render::renderable::FlexRenderable;
@@ -218,6 +219,7 @@ impl BottomPane {
             disable_paste_burst,
         );
         composer.set_frame_requester(frame_requester.clone());
+        composer.set_animations_enabled(animations_enabled);
         composer.set_skill_mentions(skills);
         Self {
             composer,
@@ -737,11 +739,14 @@ impl BottomPane {
             // Hide the status indicator when a task completes, but keep other modal views.
             self.hide_status_indicator();
         }
+
+        self.sync_cli_sprite_mode();
     }
 
     /// Hide the status indicator while leaving task-running state untouched.
     pub(crate) fn hide_status_indicator(&mut self) {
         if self.status.take().is_some() {
+            self.sync_cli_sprite_mode();
             self.request_redraw();
         }
     }
@@ -754,6 +759,7 @@ impl BottomPane {
                 self.animations_enabled,
             ));
             self.sync_status_inline_message();
+            self.sync_cli_sprite_mode();
             self.request_redraw();
         }
     }
@@ -853,6 +859,15 @@ impl BottomPane {
         if let Some(status) = self.status.as_mut() {
             status.update_inline_message(self.unified_exec_footer.summary_text());
         }
+    }
+
+    fn sync_cli_sprite_mode(&mut self) {
+        let mode = if self.is_task_running || self.status.is_some() {
+            CliSpriteMode::Running
+        } else {
+            CliSpriteMode::Idle
+        };
+        self.composer.set_cli_sprite_mode(mode);
     }
 
     pub(crate) fn composer_is_empty(&self) -> bool {

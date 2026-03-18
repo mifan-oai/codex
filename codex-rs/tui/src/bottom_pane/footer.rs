@@ -41,6 +41,7 @@
 //! In short: `single_line_footer_layout` chooses *what* best fits, and the two
 //! render helpers choose whether to draw the chosen line or the default
 //! `FooterProps` mapping.
+use crate::cli_sprite::FOOTER_GAP;
 use crate::key_hint;
 use crate::key_hint::KeyBinding;
 use crate::render::line_utils::prefix_lines;
@@ -84,6 +85,14 @@ pub(crate) struct FooterProps {
     /// When both this label and the configured status line are available, they are rendered on the
     /// same row separated by ` · `.
     pub(crate) active_agent_label: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct FooterRenderOptions {
+    pub(crate) collaboration_mode_indicator: Option<CollaborationModeIndicator>,
+    pub(crate) show_cycle_hint: bool,
+    pub(crate) show_shortcuts_hint: bool,
+    pub(crate) show_queue_hint: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -203,22 +212,26 @@ pub(crate) fn footer_height(props: &FooterProps) -> u16 {
 }
 
 /// Render a single precomputed footer line.
+#[allow(dead_code)]
 pub(crate) fn render_footer_line(area: Rect, buf: &mut Buffer, line: Line<'static>) {
+    render_footer_line_with_sprite(area, buf, line, None);
+}
+
+pub(crate) fn render_footer_line_with_sprite(
+    area: Rect,
+    buf: &mut Buffer,
+    line: Line<'static>,
+    sprite_frame: Option<&str>,
+) {
     Paragraph::new(prefix_lines(
-        vec![line],
+        vec![prefix_footer_line_with_sprite(line, sprite_frame)],
         " ".repeat(FOOTER_INDENT_COLS).into(),
         " ".repeat(FOOTER_INDENT_COLS).into(),
     ))
     .render(area, buf);
 }
 
-/// Render footer content directly from `FooterProps`.
-///
-/// This is intentionally not part of the width-based collapse/fallback logic.
-/// Transient instructional states (shortcut overlay, Esc hint, quit reminder)
-/// prioritize "what to do next" instructions and currently suppress the
-/// collaboration mode label entirely. When collapse logic has already chosen a
-/// specific single line, prefer `render_footer_line`.
+#[allow(dead_code)]
 pub(crate) fn render_footer_from_props(
     area: Rect,
     buf: &mut Buffer,
@@ -228,18 +241,68 @@ pub(crate) fn render_footer_from_props(
     show_shortcuts_hint: bool,
     show_queue_hint: bool,
 ) {
-    Paragraph::new(prefix_lines(
-        footer_from_props_lines(
-            props,
+    render_footer_from_props_with_sprite(
+        area,
+        buf,
+        props,
+        FooterRenderOptions {
             collaboration_mode_indicator,
             show_cycle_hint,
             show_shortcuts_hint,
             show_queue_hint,
+        },
+        None,
+    );
+}
+
+pub(crate) fn render_footer_from_props_with_sprite(
+    area: Rect,
+    buf: &mut Buffer,
+    props: &FooterProps,
+    options: FooterRenderOptions,
+    sprite_frame: Option<&str>,
+) {
+    Paragraph::new(prefix_lines(
+        prefix_footer_lines_with_sprite(
+            footer_from_props_lines(
+                props,
+                options.collaboration_mode_indicator,
+                options.show_cycle_hint,
+                options.show_shortcuts_hint,
+                options.show_queue_hint,
+            ),
+            sprite_frame,
         ),
         " ".repeat(FOOTER_INDENT_COLS).into(),
         " ".repeat(FOOTER_INDENT_COLS).into(),
     ))
     .render(area, buf);
+}
+
+fn prefix_footer_lines_with_sprite(
+    mut lines: Vec<Line<'static>>,
+    sprite_frame: Option<&str>,
+) -> Vec<Line<'static>> {
+    let Some(first) = lines.first().cloned() else {
+        return lines;
+    };
+    lines[0] = prefix_footer_line_with_sprite(first, sprite_frame);
+    lines
+}
+
+fn prefix_footer_line_with_sprite(
+    line: Line<'static>,
+    sprite_frame: Option<&str>,
+) -> Line<'static> {
+    let Some(sprite_frame) = sprite_frame else {
+        return line;
+    };
+
+    let mut spans = Vec::with_capacity(line.spans.len() + 2);
+    spans.push(Span::from(sprite_frame.to_string()).magenta());
+    spans.push(Span::from(FOOTER_GAP));
+    spans.extend(line.spans);
+    Line::from(spans)
 }
 
 pub(crate) fn left_fits(area: Rect, left_width: u16) -> bool {
@@ -1238,6 +1301,33 @@ mod tests {
         assert_snapshot!(name, terminal.backend());
     }
 
+    fn snapshot_footer_with_sprite(
+        name: &str,
+        width: u16,
+        props: &FooterProps,
+        sprite_frame: &str,
+    ) {
+        let height = footer_height(props).max(1);
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|f| {
+                render_footer_from_props_with_sprite(
+                    f.area(),
+                    f.buffer_mut(),
+                    props,
+                    FooterRenderOptions {
+                        collaboration_mode_indicator: None,
+                        show_cycle_hint: true,
+                        show_shortcuts_hint: true,
+                        show_queue_hint: false,
+                    },
+                    Some(sprite_frame),
+                );
+            })
+            .unwrap();
+        assert_snapshot!(name, terminal.backend());
+    }
+
     fn render_footer_with_mode_indicator(
         width: u16,
         props: &FooterProps,
@@ -1657,6 +1747,41 @@ mod tests {
         };
 
         snapshot_footer("footer_status_line_with_active_agent_label", props);
+
+        let props = FooterProps {
+            mode: FooterMode::ComposerEmpty,
+            esc_backtrack_hint: false,
+            use_shift_enter_hint: false,
+            is_task_running: false,
+            collaboration_modes_enabled: false,
+            is_wsl: false,
+            quit_shortcut_key: key_hint::ctrl(KeyCode::Char('c')),
+            context_window_percent: None,
+            context_window_used_tokens: None,
+            status_line_value: None,
+            status_line_enabled: false,
+            active_agent_label: None,
+        };
+
+        snapshot_footer_with_sprite("footer_sprite_idle_prefix", 80, &props, "<o_o>");
+    }
+
+    #[test]
+    fn footer_sprite_prefix_applies_to_first_line_only() {
+        let lines =
+            prefix_footer_lines_with_sprite(vec!["first".into(), "second".into()], Some("<o_o>"));
+
+        assert_eq!(
+            lines,
+            vec![
+                Line::from(vec![
+                    Span::from("<o_o>").magenta(),
+                    Span::from(FOOTER_GAP),
+                    "first".into(),
+                ]),
+                "second".into(),
+            ],
+        );
     }
 
     #[test]
